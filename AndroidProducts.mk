@@ -17,5 +17,6 @@
 #
 
 PRODUCT_MAKEFILES := \
-     $(LOCAL_DIR)/ofox_fajita.mk
+     $(LOCAL_DIR)/ofox_fajita.mk \
+     $(LOCAL_DIR)/ofox_enchilada.mk
 

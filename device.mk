@@ -9,6 +9,9 @@ LOCAL_PATH := device/oneplus/fajita
 # define hardware platform
 PRODUCT_PLATFORM := sdm845
 
+# Device asserts - OnePlus 6 (enchilada) and OnePlus 6T (fajita)
+TARGET_OTA_ASSERT_DEVICE := fajita,enchilada,OnePlus6T,OnePlus6
+
 PRODUCT_SHIPPING_API_LEVEL := 28
 
 # A/B support

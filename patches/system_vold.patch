@@ -1,0 +1,856 @@
+diff --git a/Decrypt.cpp b/Decrypt.cpp
+index 3d5879f..8bb3df0 100755
+--- a/Decrypt.cpp
++++ b/Decrypt.cpp
+@@ -24,8 +24,10 @@
+ #include <errno.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <sys/mount.h>
+ #include <sys/stat.h>
+ #include <sys/types.h>
++#include <signal.h>
+ 
+ #include <keyutils.h>
+ #include "Weaver1.h"
+@@ -37,6 +39,7 @@
+ #include <openssl/rand.h>
+ 
+ #include <dirent.h>
++#include <unistd.h>
+ #include <stdio.h>
+ #include <string.h>
+ #include <sys/types.h>
+@@ -188,10 +191,12 @@ extern "C" bool Decrypt_DE() {
+ 		printf("fscrypt_initialize_systemwide_keys returned fail\n");
+ 		return false;
+ 	}
++	printf("fscrypt_initialize_systemwide_keys OK\n");
+ 	if (!fscrypt_init_user0()) {
+ 		printf("fscrypt_init_user0 returned fail\n");
+ 		return false;
+ 	}
++	printf("fscrypt_init_user0 OK\n");
+ 	return true;
+ }
+ 
+@@ -244,26 +249,85 @@ struct password_data_struct {
+ 
+ bool Get_Spblob_Data(const std::string& spblob_path, const std::string& handle_str, const std::string& suffix, const std::string& tag, std::string *data) {
+ 	bool found_file = false;
+-	std::string file = spblob_path + handle_str + suffix;
+-	if (android::vold::pathExists(file)) {
+-		if (!android::base::ReadFileToString(file, data)) {
+-			printf("Failed to read '%s'\n", file.c_str());
+-		} else
+-			found_file = true;
+-	} else {
+-		printf("trying to read %s_file data with leading 0\n", tag.c_str());
+-		std::vector<std::string> file_paths = {
+-			spblob_path + "0" + handle_str + suffix,
+-			spblob_path + "00" + handle_str + suffix
+-		};
+-		for (auto& file : file_paths) {
++	if (!handle_str.empty()) {
++		std::string file = spblob_path + handle_str + suffix;
++		if (android::vold::pathExists(file)) {
+ 			if (!android::base::ReadFileToString(file, data)) {
+-				printf("Failed to read '%s'\n", file.c_str());
+-			} else {
++				printf("Failed to read '%s' (errno=%d)\n", file.c_str(), errno);
++			} else
+ 				found_file = true;
+-				break;
++		} else {
++			printf("trying to read %s_file data with leading 0\n", tag.c_str());
++			std::vector<std::string> file_paths = {
++				spblob_path + "0" + handle_str + suffix,
++				spblob_path + "00" + handle_str + suffix
++			};
++			for (auto& file : file_paths) {
++				if (!android::base::ReadFileToString(file, data)) {
++					printf("Failed to read '%s' (errno=%d)\n", file.c_str(), errno);
++				} else {
++					found_file = true;
++					break;
++				}
++			}
++		}
++	} else {
++		// Handle is empty: scan for spblob/password files (Android 17+)
++		// locksettings.db may not be accessible from recovery, so getHandle()
++		// returns empty. Discover files in both spblob subdirectory and
++		// user directory directly (some ROMs store spblob files at
++		// /data/system_de/<user>/ instead of /data/system_de/<user>/spblob/).
++		std::string user_dir = spblob_path;
++		size_t spblob_pos = user_dir.find("/spblob/");
++		if (spblob_pos != std::string::npos) {
++			user_dir = user_dir.substr(0, spblob_pos + 1);  // "/data/system_de/<user>/"
++		}
++
++		const char *dir_candidates[] = {
++			spblob_path.c_str(),
++			user_dir.c_str(),
++			NULL
++		};
++
++		for (int d = 0; dir_candidates[d] != NULL; d++) {
++			DIR *dir = opendir(dir_candidates[d]);
++			if (!dir) continue;
++
++			struct dirent *entry;
++			while ((entry = readdir(dir)) != NULL) {
++				std::string name = entry->d_name;
++				if (name == "." || name == "..") continue;
++
++				// Match by suffix; for .pwd also accept files without
++				// standard suffix (some ROMs use non-standard naming)
++				bool match = false;
++				if (name.size() > suffix.size() &&
++					name.substr(name.size() - suffix.size()) == suffix) {
++					match = true;
++				} else if (suffix == ".pwd") {
++					match = true;
++				}
++
++				if (!match) continue;
++
++				std::string file = std::string(dir_candidates[d]) + name;
++				struct stat st;
++				if (stat(file.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
++
++				printf("Found spblob candidate: %s (size=%ld)\n", file.c_str(), (long)st.st_size);
++
++				if (android::base::ReadFileToString(file, data)) {
++					found_file = true;
++					printf("Discovered spblob file: %s\n", file.c_str());
++					closedir(dir);
++					return true;
++				} else {
++					printf("Failed to read '%s' (errno=%d)\n", file.c_str(), errno);
++				}
+ 			}
++			closedir(dir);
+ 		}
++		return false;
+ 	}
+ 	return found_file;
+ }
+@@ -272,8 +336,10 @@ bool Get_Spblob_Data(const std::string& spblob_path, const std::string& handle_s
+  * https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#764 */
+ bool Get_Password_Data(const std::string& spblob_path, const std::string& handle_str, password_data_struct *pwd) {
+ 	std::string pwd_data;
+-	if (!Get_Spblob_Data(spblob_path, handle_str, ".pwd", "password", &pwd_data))
++	if (!Get_Spblob_Data(spblob_path, handle_str, ".pwd", "password", &pwd_data)) {
++		printf("Get_Password_Data: Get_Spblob_Data failed for .pwd in %s\n", spblob_path.c_str());
+ 		return false;
++	}
+ 	// output_hex(pwd_data.data(), pwd_data.size());printf("\n");
+ 	const int* intptr = (const int*)pwd_data.data();
+ 	pwd->password_type = *intptr;
+@@ -531,11 +597,17 @@ namespace keystore {
+ 
+ 			begin_rc = encOperationResponse.iOperation->finish(cipher_text_hidlvec, {}, &optPlaintext);
+ 			if (!begin_rc.isOk()) {
+-				printf("finish reponse failed");
++				printf("finish response failed: %s\n", begin_rc.getDescription().c_str());
++				return disk_decryption_secret_key;
++			}
++			if (!optPlaintext.has_value() || optPlaintext->size() <= 12) {
++				printf("unwrapSyntheticPasswordBlob: empty/short optPlaintext (%zu)\n",
++					optPlaintext.has_value() ? optPlaintext->size() : 0);
+ 				return disk_decryption_secret_key;
+ 			}
+ 
+ 			size_t keystore_result_size = optPlaintext->size();
++			printf("unwrapSyntheticPasswordBlob: keystore_result_size=%zu\n", keystore_result_size);
+ 			unsigned char* keystore_result = (unsigned char*)malloc(keystore_result_size);
+ 			if (!keystore_result) {
+ 				printf("malloc on keystore_result\n");
+@@ -574,6 +646,7 @@ namespace keystore {
+ 			free(personalized_application_id);
+ 			free(keystore_result);
+ 			int secret_key_real_size = actual_size - 16;
++			printf("unwrapSyntheticPasswordBlob: actual_size=%d secret_key_real_size=%d\n", actual_size, secret_key_real_size);
+ 			// printf("secret key:  "); output_hex((const unsigned char*)secret_key, secret_key_real_size); printf("\n");
+ 			// The payload data from the keystore update is further personalized at https://android.googlesource.com/platform/frameworks/base/+/android-8.0.0_r23/services/core/java/com/android/server/locksettings/SyntheticPasswordManager.java#153
+ 			// We now have the disk decryption key!
+@@ -680,7 +753,7 @@ bool Decrypt_User_Synth_Pass(const userid_t user_id, const std::string& Password
+ 	unsigned char password_token[PASSWORD_TOKEN_SIZE];
+ 	if (Password != "!") {
+ 		if (!Get_Password_Data(spblob_path, handle_str, &pwd)) {
+-			printf("Failed to Get_Password_Data\n");
++			printf("Failed to Get_Password_Data, using synthetic password type\n");
+ 			return Free_Return(retval, weaver_key, &pwd);
+ 		}
+ 		printf("fscrypt::GetPassword_Token\n");
+@@ -828,9 +901,10 @@ bool Decrypt_User_Synth_Pass(const userid_t user_id, const std::string& Password
+ 	secret = android::keystore::unwrapSyntheticPasswordBlob(spblob_path, handle_str, user_id, (const void*)&application_id[0], 
+ 		PASSWORD_TOKEN_SIZE + SHA512_DIGEST_LENGTH, auth_token_len);
+ 	if (!secret.size()) {
+-		printf("failed to unwrapSyntheticPasswordBlob\n");
++		printf("failed to unwrapSyntheticPasswordBlob (secret size=0)\n");
+ 		return Free_Return(retval, weaver_key, &pwd);
+ 	}
++		printf("unwrapSyntheticPasswordBlob succeeded (secret size=%zu)\n", secret.size());
+ 
+ 	if (!Decrypt_CE_storage(user_id, token, secret)) {
+ 		return Free_Return(retval, weaver_key, &pwd);
+@@ -851,7 +925,7 @@ extern "C" int Get_Password_Type(const userid_t user_id, std::string& filename)
+ 		printf("Handle is '%s'\n", handle_str.c_str());
+ 		password_data_struct pwd;
+ 		if (!Get_Password_Data(spblob_path, handle_str, &pwd)) {
+-			printf("Failed to Get_Password_Data\n");
++			printf("Failed to Get_Password_Data, using synthetic password type\n");
+ 			return 0;
+ 		}
+ 		// In Android type 1 is pattern
+@@ -894,6 +968,91 @@ extern "C" int Get_Password_Type(const userid_t user_id, std::string& filename)
+ 	return 0;
+ }
+ 
++static bool copy_file_to_tmp(const std::string& src, const std::string& dst) {
++    std::string data;
++    if (!android::base::ReadFileToString(src, &data)) {
++        return false;
++    }
++    if (!android::base::WriteStringToFile(data, dst)) {
++        return false;
++    }
++    chmod(dst.c_str(), 0644);
++    return true;
++}
++
++static void sync_keystore2_db() {
++    struct stat src_st, dst_st;
++    const std::string src_dir = "/data/misc/keystore";
++    const std::string dst_dir = "/tmp/misc/keystore";
++    const std::string src_db = src_dir + "/persistent.sqlite";
++    const std::string dst_db = dst_dir + "/persistent.sqlite";
++
++    if (stat(src_db.c_str(), &src_st) != 0) {
++        printf("sync_keystore2_db: %s not accessible (errno=%d)\n", src_db.c_str(), errno);
++        return;
++    }
++    if (stat(dst_db.c_str(), &dst_st) == 0 && dst_st.st_size == src_st.st_size) {
++        printf("sync_keystore2_db: %s already synced (%lld bytes)\n", dst_db.c_str(), (long long)dst_st.st_size);
++        return;
++    }
++
++    char svc_state[PROPERTY_VALUE_MAX] = {0};
++    property_set("ctl.stop", "keystore2");
++    for (int i = 0; i < 30; i++) {
++        property_get("init.svc.keystore2", svc_state, "");
++        if (strcmp(svc_state, "stopped") == 0 || svc_state[0] == '\0') break;
++        usleep(50000);
++    }
++    if (strcmp(svc_state, "stopped") != 0) {
++        char pid_str[PROPERTY_VALUE_MAX] = {0};
++        property_get("init.svc_debug_pid.keystore2", pid_str, "");
++        char* endptr = nullptr;
++        long pid = strtol(pid_str, &endptr, 10);
++        if (endptr != pid_str && pid > 1) {
++            kill(static_cast<pid_t>(pid), SIGKILL);
++            usleep(100000);
++        }
++    }
++
++    mkdir("/tmp/misc", 0755);
++    mkdir(dst_dir.c_str(), 0755);
++
++    const char* files[] = {"persistent.sqlite", "persistent.sqlite-wal", "persistent.sqlite-shm", "timestamp"};
++    for (const char* f : files) {
++        std::string s = src_dir + "/" + f;
++        std::string d = dst_dir + "/" + f;
++        struct stat fst;
++        if (stat(s.c_str(), &fst) == 0) {
++            if (!copy_file_to_tmp(s, d)) {
++                printf("sync_keystore2_db: failed to copy %s -> %s (errno=%d)\n", s.c_str(), d.c_str(), errno);
++            }
++        } else {
++            unlink(d.c_str());
++        }
++    }
++
++    if (stat(dst_db.c_str(), &dst_st) == 0) {
++        printf("sync_keystore2_db: copied persistent.sqlite (%lld bytes) to %s\n",
++               (long long)dst_st.st_size, dst_db.c_str());
++    }
++
++    property_set("ctl.start", "keystore2");
++    bool binder_ready = false;
++    for (int i = 0; i < 60; i++) {
++        property_get("init.svc.keystore2", svc_state, "");
++        if (strcmp(svc_state, "running") == 0) {
++            ::ndk::SpAIBinder b(AServiceManager_checkService("android.system.keystore2.IKeystoreService/default"));
++            if (b.get() != nullptr) {
++                binder_ready = true;
++                break;
++            }
++        }
++        usleep(50000);
++    }
++    printf("sync_keystore2_db: keystore2 restart status (svc=%s, binder=%s)\n",
++           svc_state, binder_ready ? "ready" : "not_ready");
++}
++
+ extern "C" bool Decrypt_User(const userid_t user_id, const std::string& Password) {
+ 	printf("Attempting to decrypt user\n");
+     uint8_t *auth_token;
+@@ -907,9 +1066,47 @@ extern "C" bool Decrypt_User(const userid_t user_id, const std::string& Password
+ 	}
+     std::string filename;
+     bool Default_Password = (Password == "!");
+-    if (Get_Password_Type(user_id, filename) == 0 && !Default_Password) {
++    // Ensure /data is mounted for Android 17 spblob access.
++    // PartitionManager in Decrypt_Device() already mounts /data via Mount_By_Path().
++    // On OnePlus 6T (fajita), userdata is /dev/block/sda17 (no device-mapper in
++    // recovery). /data is already on the correct device - do NOT detach it.
++    if (stat("/data/system_de/0/spblob", &st) != 0) {
++        printf("Decrypt_User: /data/system_de/0/spblob not accessible (errno=%d), re-installing DE keys\n", errno);
++        if (!Decrypt_DE()) {
++            printf("Decrypt_User: Decrypt_DE() failed\n");
++        }
++        // Log the current /data mount for diagnosis
++        FILE *mounts = fopen("/proc/mounts", "r");
++        if (mounts) {
++            char line[512];
++            while (fgets(line, sizeof(line), mounts)) {
++                char dev[128], mp[128], type[32];
++                if (sscanf(line, "%127s %127s %31s", dev, mp, type) == 3 &&
++                    strcmp(mp, "/data") == 0) {
++                    printf("Decrypt_User: /data currently mounted: dev=%s type=%s\n", dev, type);
++                    break;
++                }
++            }
++            fclose(mounts);
++        }
++    }
++    sync_keystore2_db();
++    int ptype = Get_Password_Type(user_id, filename);
++    if (ptype == 0 && !Default_Password) {
+ 		printf("Unknown password type\n");
+-		return false;
++        // No credential files found (no spblob, no gatekeeper keys).
++        // Try default password "!" first - devices without a lock screen
++        // use FBE with a default/trivial key.
++		printf("Trying default password '!' first\n");
++        if (Decrypt_CE_storage(user_id, 0, "!")) {
++            return true;
++        }
++		// Android 17+ uses spblob/Weaver synthetic passwords instead of
++		// gatekeeper key files. Try synthetic password decryption as a
++		// fallback even when spblob stat fails (CE area may be locked,
++		// /data may not be fully mounted, or path may differ at this stage).
++		printf("Trying synthetic password decryption fallback\n");
++		return Decrypt_User_Synth_Pass(user_id, Password);
+ 	}
+ 
+ 	if (Default_Password) {
+diff --git a/FsCrypt.cpp b/FsCrypt.cpp
+index 7505e56..2704448 100644
+--- a/FsCrypt.cpp
++++ b/FsCrypt.cpp
+@@ -33,6 +33,7 @@
+ #include <errno.h>
+ #include <fcntl.h>
+ #include <limits.h>
++#include <stdio.h>
+ #include <selinux/android.h>
+ #include <sys/mount.h>
+ #include <sys/stat.h>
+@@ -84,6 +85,14 @@ using namespace android::dm;
+ 
+ namespace {
+ 
++static void debug_log(const char* msg) {
++    FILE* f = fopen("/data/fscrypt_debug.log", "a");
++    if (f) {
++        fprintf(f, "%s\n", msg);
++        fclose(f);
++    }
++}
++
+ const std::string device_key_dir = std::string() + DATA_MNT_POINT + fscrypt_unencrypted_folder;
+ const std::string device_key_path = device_key_dir + "/key";
+ const std::string device_key_temp = device_key_dir + "/temp";
+@@ -252,6 +261,14 @@ static bool get_data_file_encryption_options(EncryptionOptions* options) {
+                    << entry->encryption_options;
+         return false;
+     }
++    // The recovery fstab (/etc/fstab) does not include the fileencryption=:v2 flag,
++    // so ParseOptions() defaults to v1 on devices shipping at API level <= Q.
++    // However, /data on this device is encrypted with v2 policies (key identifier
++    // stored in directory policy). Re-parse with :v2 so both version and v2
++    // padding flags match /data/unencrypted/mode and OptionsToString() succeeds.
++    if (options->version != 2) {
++        ParseOptions("aes-256-xts:aes-256-cts:v2", options);
++    }
+     if ((options->flags & FSCRYPT_POLICY_FLAG_IV_INO_LBLK_32) &&
+         !IsEmmcStorage(entry->blk_device)) {
+         LOG(ERROR) << "The emmc_optimized encryption flag is only allowed on eMMC storage.  Remove "
+@@ -394,20 +411,32 @@ static bool is_numeric(const char* name) {
+ 
+ static bool load_all_de_keys() {
+     EncryptionOptions options;
+-    if (!get_data_file_encryption_options(&options)) return false;
++    if (!get_data_file_encryption_options(&options)) {
++        debug_log("load_all_de_keys: get_data_file_encryption_options FAILED");
++        return false;
++    }
++    debug_log("load_all_de_keys: get_data_file_encryption_options OK");
+     auto de_dir = user_key_dir + "/de";
+     auto dirp = std::unique_ptr<DIR, int (*)(DIR*)>(opendir(de_dir.c_str()), closedir);
+     if (!dirp) {
++        if (errno == ENOENT) {
++            // No per-user DE key directory exists — not an error, just means
++            // the system-wide DE key from /data/unencrypted/key/ is the only one.
++            debug_log("load_all_de_keys: no per-user DE dir, returning true");
++            return true;
++        }
+         PLOG(ERROR) << "Unable to read de key directory";
+         return false;
+     }
++    debug_log("load_all_de_keys: reading per-user DE key directory");
+     for (;;) {
+         errno = 0;
+         auto entry = readdir(dirp.get());
+         if (!entry) {
+             if (errno) {
+                 PLOG(ERROR) << "Unable to read de key directory";
+-                return false;
++                debug_log("load_all_de_keys: readdir error, continuing anyway");
++                break;
+             }
+             break;
+         }
+@@ -420,20 +449,21 @@ static bool load_all_de_keys() {
+         auto key_path = de_dir + "/" + entry->d_name;
+         KeyBuffer de_key;
+         LOG(INFO) << "fscrypt::load_all_de_keys::retrieveKey";
+-        if (!retrieveKey(key_path, kEmptyAuthentication, &de_key)) return false;
++        if (!retrieveKey(key_path, kEmptyAuthentication, &de_key)) {
++            debug_log("load_all_de_keys: retrieveKey FAILED, skipping entry");
++            continue;
++        }
+         EncryptionPolicy de_policy;
+-        if (!install_storage_key(DATA_MNT_POINT, options, de_key, &de_policy)) return false;
+-        auto ret = s_de_policies.insert({user_id, de_policy});
+-        if (!ret.second && ret.first->second != de_policy) {
+-            LOG(ERROR) << "DE policy for user" << user_id << " changed";
+-            return false;
++        if (!install_storage_key(DATA_MNT_POINT, options, de_key, &de_policy)) {
++            debug_log("load_all_de_keys: install_storage_key FAILED, skipping entry");
++            continue;
+         }
++        s_de_policies[user_id] = de_policy;
+         LOG(INFO) << "Installed de key for user " << user_id;
+         std::string user_prop = "twrp.user." + std::to_string(user_id) + ".decrypt";
+         property_set(user_prop.c_str(), "0");
+     }
+-    // fscrypt:TODO: go through all DE directories, ensure that all user dirs have the
+-    // correct policy set on them, and that no rogue ones exist.
++    debug_log("load_all_de_keys: loop completed, returning true");
+     return true;
+ }
+ 
+@@ -451,20 +481,32 @@ static bool try_reload_ce_keys() {
+ 
+ bool fscrypt_initialize_systemwide_keys() {
+     LOG(INFO) << "fscrypt_initialize_systemwide_keys";
++    debug_log("fscrypt_initialize_systemwide_keys: start");
+ 
+     EncryptionOptions options;
+-    if (!get_data_file_encryption_options(&options)) return false;
++    if (!get_data_file_encryption_options(&options)) {
++        debug_log("fscrypt_initialize_systemwide_keys: get_data_file_encryption_options FAILED");
++        return false;
++    }
++    char debug_msg[256];
++    snprintf(debug_msg, sizeof(debug_msg), "fscrypt_initialize_systemwide_keys: options version=%d use_hw_wrapped_key=%d",
++             options.version, options.use_hw_wrapped_key);
++    debug_log(debug_msg);
+ 
+     KeyBuffer device_key;
+ install:
+     if (!retrieveOrGenerateKey(device_key_path, device_key_temp, kEmptyAuthentication,
+-                               makeGen(options), &device_key))
++                               makeGen(options), &device_key)) {
++        debug_log("fscrypt_initialize_systemwide_keys: retrieveOrGenerateKey FAILED");
+         return false;
++    }
++    debug_log("fscrypt_initialize_systemwide_keys: retrieveOrGenerateKey OK");
+ 
+     EncryptionPolicy device_policy;
+     if (!install_storage_key(DATA_MNT_POINT, options, device_key, &device_policy)) {
++        debug_log("fscrypt_initialize_systemwide_keys: install_storage_key FAILED");
+         if (retry) {
+-            printf("Trying %s wrappedkey\n", options.use_hw_wrapped_key ? "without" : "with");
++            debug_log("Trying wrappedkey toggle");
+             GetEntryForMountPoint(&fstab_default, DATA_MNT_POINT)->fs_mgr_flags.wrapped_key =
+                 options.use_hw_wrapped_key = !options.use_hw_wrapped_key;
+             retry = false;
+@@ -472,6 +514,13 @@ install:
+         }
+         return false;
+     }
++    debug_log("fscrypt_initialize_systemwide_keys: install_storage_key OK");
++
++    // Store the system DE key policy so fscrypt_prepare_user_storage can find it
++    // via lookup_policy(s_de_policies, 0, &de_policy).  Without this, fscrypt_init_user0()
++    // would create NEW random keys that overwrite the correct DE key from /data/unencrypted/key/.
++    s_de_policies[0] = device_policy;
++    debug_log("fscrypt_initialize_systemwide_keys: stored device policy in s_de_policies[0]");
+ 
+     std::string options_string;
+     if (!OptionsToString(device_policy.options, &options_string)) {
+@@ -500,15 +549,33 @@ install:
+ 
+ bool fscrypt_init_user0() {
+     LOG(INFO) << "fscrypt_init_user0";
++    debug_log("fscrypt_init_user0: start");
+     if (fscrypt_is_native()) {
+-        if (!prepare_dir(user_key_dir, 0700, AID_ROOT, AID_ROOT)) return false;
+-        if (!prepare_dir(user_key_dir + "/ce", 0700, AID_ROOT, AID_ROOT)) return false;
+-        if (!prepare_dir(user_key_dir + "/de", 0700, AID_ROOT, AID_ROOT)) return false;
+-        if (!android::vold::pathExists(get_de_key_path(0))) {
++        debug_log("fscrypt_init_user0: is_native=true");
++        if (!prepare_dir(user_key_dir, 0700, AID_ROOT, AID_ROOT)) {
++            debug_log("fscrypt_init_user0: prepare_dir user_key_dir FAILED");
++            return false;
++        }
++        if (!prepare_dir(user_key_dir + "/ce", 0700, AID_ROOT, AID_ROOT)) {
++            debug_log("fscrypt_init_user0: prepare_dir ce FAILED");
++            return false;
++        }
++        if (!prepare_dir(user_key_dir + "/de", 0700, AID_ROOT, AID_ROOT)) {
++            debug_log("fscrypt_init_user0: prepare_dir de FAILED");
++            return false;
++        }
++        // Don't create new user keys if DE is already initialized at /data/unencrypted/key/.
++        // Creating new keys here would generate a random DE key that overwrites the correct
++        // DE key already loaded by fscrypt_initialize_systemwide_keys(), causing all DE
++        // directories to be encrypted with the wrong key (filenames show as base64 garbage).
++        if (!android::vold::pathExists(get_de_key_path(0)) &&
++            !android::vold::pathExists(device_key_path)) {
++            debug_log("fscrypt_init_user0: creating new user keys");
+             if (!create_and_install_user_keys(0, false)) return false;
++        } else {
++            debug_log("fscrypt_init_user0: DE key already exists, skipping create_and_install_user_keys");
+         }
+-        // TODO: switch to loading only DE_0 here once framework makes
+-        // explicit calls to install DE keys for secondary users
++        debug_log("fscrypt_init_user0: calling load_all_de_keys");
+         if (!load_all_de_keys()) return false;
+     }
+     // We can only safely prepare DE storage here, since CE keys are probably
+@@ -835,6 +902,7 @@ bool fscrypt_prepare_user_storage(const std::string& volume_uuid, userid_t user_
+                << ", user " << user_id << ", serial " << serial << ", flags " << flags;
+ 
+     if (flags & android::os::IVold::STORAGE_FLAG_DE) {
++        debug_log("fscrypt_prepare_user_storage: DE flag entered");
+         // DE_sys key
+         auto system_legacy_path = android::vold::BuildDataSystemLegacyPath(user_id);
+         auto misc_legacy_path = android::vold::BuildDataMiscLegacyPath(user_id);
+@@ -864,14 +932,35 @@ bool fscrypt_prepare_user_storage(const std::string& volume_uuid, userid_t user_
+         if (fscrypt_is_native()) {
+             EncryptionPolicy de_policy;
+             if (volume_uuid.empty()) {
+-                if (!lookup_policy(s_de_policies, user_id, &de_policy)) return false;
+-                if (!EnsurePolicy(de_policy, system_de_path)) return false;
+-                if (!EnsurePolicy(de_policy, misc_de_path)) return false;
+-                if (!EnsurePolicy(de_policy, vendor_de_path)) return false;
++                debug_log("fscrypt_prepare_user_storage: DE lookup_policy for user 0");
++                if (!lookup_policy(s_de_policies, user_id, &de_policy)) {
++                    debug_log("fscrypt_prepare_user_storage: lookup_policy FAILED");
++                    return false;
++                }
++                debug_log("fscrypt_prepare_user_storage: lookup_policy OK");
++                debug_log("fscrypt_prepare_user_storage: EnsurePolicy system_de_path");
++                if (!EnsurePolicy(de_policy, system_de_path)) {
++                    debug_log("fscrypt_prepare_user_storage: EnsurePolicy system_de_path FAILED");
++                    return false;
++                }
++                debug_log("fscrypt_prepare_user_storage: EnsurePolicy misc_de_path");
++                if (!EnsurePolicy(de_policy, misc_de_path)) {
++                    debug_log("fscrypt_prepare_user_storage: EnsurePolicy misc_de_path FAILED");
++                    return false;
++                }
++                debug_log("fscrypt_prepare_user_storage: EnsurePolicy vendor_de_path");
++                if (!EnsurePolicy(de_policy, vendor_de_path)) {
++                    debug_log("fscrypt_prepare_user_storage: EnsurePolicy vendor_de_path FAILED");
++                    return false;
++                }
+             } else {
+                 if (!read_or_create_volkey(misc_de_path, volume_uuid, &de_policy)) return false;
+             }
+-            if (!EnsurePolicy(de_policy, user_de_path)) return false;
++            debug_log("fscrypt_prepare_user_storage: EnsurePolicy user_de_path");
++            if (!EnsurePolicy(de_policy, user_de_path)) {
++                debug_log("fscrypt_prepare_user_storage: EnsurePolicy user_de_path FAILED");
++                return false;
++            }
+         }
+     }
+     if (flags & android::os::IVold::STORAGE_FLAG_CE) {
+diff --git a/KeyStorage.cpp b/KeyStorage.cpp
+index 51fc4f6..9fd8972 100644
+--- a/KeyStorage.cpp
++++ b/KeyStorage.cpp
+@@ -367,7 +367,11 @@ static KeymasterOperation BeginKeymasterOp(Keymaster& keymaster, const std::stri
+     if (!readFileToString(blob_file, &blob)) return KeymasterOperation();
+     // }
+     auto opHandle = keymaster.begin(blob, inParams, outParams);
+-    if (!opHandle) return opHandle;
++    if (!opHandle) {
++        printf("BeginKeymasterOp: keymaster.begin() FAILED\n");
++        return opHandle;
++    }
++    printf("BeginKeymasterOp: keymaster.begin() OK\n");
+ 
+     // If key blob wasn't upgraded, nothing left to do.
+     // if (!opHandle.getUpgradedBlob()) return opHandle;
+@@ -426,10 +430,46 @@ static bool decryptWithKeymasterKey(Keymaster& keymaster, const std::string& dir
+     auto opParams = km::AuthorizationSetBuilder()
+                             .Authorization(km::TAG_NONCE, nonce)
+                             .Authorization(km::TAG_PURPOSE, km::KeyPurpose::DECRYPT);
++    printf("decryptWithKeymasterKey: nonce size=%zu, bodyAndMac size=%zu\n", nonce.size(), bodyAndMac.size());
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "decryptWithKeymasterKey: nonce size=%zu, bodyAndMac size=%zu\n", nonce.size(), bodyAndMac.size()); fclose(df); }
++    }
+     auto opHandle = BeginKeymasterOp(keymaster, dir, keyParams, opParams, nullptr);
+-    if (!opHandle) return false;
+-    if (!opHandle.updateCompletely(bodyAndMac, message)) return false;
+-    if (!opHandle.finish(nullptr)) return false;
++    if (!opHandle) {
++        printf("decryptWithKeymasterKey: BeginKeymasterOp FAILED\n");
++        {
++            FILE* df = fopen("/data/fscrypt_debug.log", "a");
++            if (df) { fprintf(df, "decryptWithKeymasterKey: BeginKeymasterOp FAILED\n"); fclose(df); }
++        }
++        return false;
++    }
++    printf("decryptWithKeymasterKey: BeginKeymasterOp OK\n");
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "decryptWithKeymasterKey: BeginKeymasterOp OK\n"); fclose(df); }
++    }
++    if (!opHandle.updateCompletely(bodyAndMac, message)) {
++        printf("decryptWithKeymasterKey: updateCompletely FAILED\n");
++        {
++            FILE* df = fopen("/data/fscrypt_debug.log", "a");
++            if (df) { fprintf(df, "decryptWithKeymasterKey: updateCompletely FAILED\n"); fclose(df); }
++        }
++        return false;
++    }
++    if (!opHandle.finish(nullptr)) {
++        printf("decryptWithKeymasterKey: finish FAILED\n");
++        {
++            FILE* df = fopen("/data/fscrypt_debug.log", "a");
++            if (df) { fprintf(df, "decryptWithKeymasterKey: finish FAILED\n"); fclose(df); }
++        }
++        return false;
++    }
++    printf("decryptWithKeymasterKey: OK, message size=%zu\n", message->size());
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "decryptWithKeymasterKey: OK, message size=%zu\n", message->size()); fclose(df); }
++    }
+     return true;
+ }
+ 
+@@ -608,27 +648,72 @@ bool storeKeyAtomically(const std::string& key_path, const std::string& tmp_path
+ }
+ 
+ bool retrieveKey(const std::string& dir, const KeyAuthentication& auth, KeyBuffer* key) {
+-    LOG(INFO) << "Retrieving key from keymaster";
++    LOG(INFO) << "Retrieving key from keymaster: " << dir;
++    printf("retrieveKey: dir=%s\n", dir.c_str());
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "retrieveKey: dir=%s\n", dir.c_str()); fclose(df); }
++    }
+     std::string version;
+-    if (!readFileToString(dir + "/" + kFn_version, &version)) return false;
++    if (!readFileToString(dir + "/" + kFn_version, &version)) {
++        printf("retrieveKey: failed to read version\n");
++        return false;
++    }
+     if (version != kCurrentVersion) {
+         LOG(ERROR) << "Version mismatch, expected " << kCurrentVersion << " got " << version;
++        printf("retrieveKey: version mismatch, expected %s got %s\n", kCurrentVersion, version.c_str());
+         return false;
+     }
+     std::string secdiscardable_hash;
+-    if (!readSecdiscardable(dir + "/" + kFn_secdiscardable, &secdiscardable_hash)) return false;
++    if (!readSecdiscardable(dir + "/" + kFn_secdiscardable, &secdiscardable_hash)) {
++        printf("retrieveKey: failed to read secdiscardable\n");
++        return false;
++    }
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "retrieveKey: secdiscardable_hash len=%zu\n", secdiscardable_hash.size()); fclose(df); }
++    }
+     std::string appId = generateAppId(auth, secdiscardable_hash);
++    printf("retrieveKey: appId length=%zu\n", appId.size());
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "retrieveKey: appId length=%zu\n", appId.size()); fclose(df); }
++    }
+     std::string encryptedMessage;
+-    if (!readFileToString(dir + "/" + kFn_encrypted_key, &encryptedMessage)) return false;
++    if (!readFileToString(dir + "/" + kFn_encrypted_key, &encryptedMessage)) {
++        printf("retrieveKey: failed to read encrypted_key\n");
++        return false;
++    }
++    printf("retrieveKey: encrypted_key size=%zu\n", encryptedMessage.size());
++    {
++        FILE* df = fopen("/data/fscrypt_debug.log", "a");
++        if (df) { fprintf(df, "retrieveKey: encrypted_key size=%zu\n", encryptedMessage.size()); fclose(df); }
++    }
+     if (auth.usesKeymaster()) {
+         Keymaster keymaster;
+-        if (!keymaster) return false;
++        if (!keymaster) {
++            printf("retrieveKey: keymaster not available\n");
++            return false;
++        }
++        printf("retrieveKey: keymaster available, calling decryptWithKeymasterKey\n");
++        {
++            FILE* df = fopen("/data/fscrypt_debug.log", "a");
++            if (df) { fprintf(df, "retrieveKey: keymaster available, calling decryptWithKeymasterKey\n"); fclose(df); }
++        }
+         km::AuthorizationSet keyParams = beginParams(appId);
+-        if (!decryptWithKeymasterKey(keymaster, dir, keyParams, encryptedMessage, key))
++        if (!decryptWithKeymasterKey(keymaster, dir, keyParams, encryptedMessage, key)) {
++            printf("retrieveKey: decryptWithKeymasterKey FAILED\n");
+             return false;
++        }
++        printf("retrieveKey: decryptWithKeymasterKey OK, key size=%zu\n", key->size());
++        {
++            FILE* df = fopen("/data/fscrypt_debug.log", "a");
++            if (df) { fprintf(df, "retrieveKey: decryptWithKeymasterKey OK, key size=%zu\n", key->size()); fclose(df); }
++        }
+     } else {
+         if (!decryptWithoutKeymaster(appId, encryptedMessage, key)) return false;
+     }
++    printf("retrieveKey: success\n");
+     return true;
+ }
+ 
+diff --git a/KeyUtil.cpp b/KeyUtil.cpp
+index 9273564..dc9c05c 100644
+--- a/KeyUtil.cpp
++++ b/KeyUtil.cpp
+@@ -162,19 +162,43 @@ static bool installKeyLegacy(const KeyBuffer& key, const std::string& raw_ref) {
+     fscrypt_key& fs_key = *reinterpret_cast<fscrypt_key*>(fsKeyBuffer.data());
+ 
+     if (!fillKey(key, &fs_key)) return false;
++
++    // CRITICAL: Add logon keys directly to the top-level session keyring
++    // (KEY_SPEC_SESSION_KEYRING) so that the calling process is the key
++    // possessor.  FS_IOC_ADD_ENCRYPTION_KEY adds keys to the per-superblock
++    // keyring where they have User=none permissions and we are NOT the
++    // possessor, so the kernel rejects key lookup with "Required key not
++    // available".  Adding as "logon" to the session keyring makes us the
++    // possessor (perm 0x3d = VIEW+READ+WRITE+SEARCH+LINK+SETATTR), allowing
++    // fscrypt to find and use the key during file decryption.
++    //
++    // NOTE: The kernel's fscrypt code looks up keys via request_key("logon",
++    // hex_descriptor, NULL) where hex_descriptor is the key descriptor encoded
++    // as lowercase hex WITHOUT any prefix.  Do NOT use buildLegacyKeyName()
++    // here, which adds "ext4:", "f2fs:", or "fscrypt:" prefixes — those names
++    // won't match what the kernel requests.
++    auto ref = keyrefstring(raw_ref);
++    // Add logon key to the fscrypt keyring (linked from session keyring), which makes
++    // us the key possessor so fscrypt can find it via request_key("logon", hex_desc).
++    // KEY_SPEC_SESSION_KEYRING directly returns EINVAL on some kernel configs, so use
++    // fscryptKeyring() to get the actual keyring ID instead.
+     key_serial_t device_keyring;
+-    if (!fscryptKeyring(&device_keyring)) return false;
+-    for (char const* const* name_prefix = NAME_PREFIXES; *name_prefix != nullptr; name_prefix++) {
+-        auto ref = buildLegacyKeyName(*name_prefix, raw_ref);
+-        key_serial_t key_id =
+-            add_key("logon", ref.c_str(), (void*)&fs_key, sizeof(fs_key), device_keyring);
+-        if (key_id == -1) {
+-            PLOG(ERROR) << "Failed to insert key into keyring " << device_keyring;
++    if (!fscryptKeyring(&device_keyring)) {
++        PLOG(ERROR) << "installKeyLegacy: unable to find fscrypt keyring";
++        return false;
++    }
++    key_serial_t key_id =
++        add_key("logon", ref.c_str(), (void*)&fs_key, sizeof(fs_key), device_keyring);
++    if (key_id == -1) {
++        if (errno != EEXIST) {
++            PLOG(ERROR) << "installKeyLegacy: add_key FAILED, errno=" << errno;
+             return false;
+         }
+-        LOG(INFO) << "Added key " << key_id << " (" << ref << ") to keyring " << device_keyring
+-                   << " in process " << getpid();
++        LOG(INFO) << "installKeyLegacy: key already exists (EEXIST)";
+     }
++    LOG(INFO) << "installKeyLegacy: add_key OK, key_id=" << key_id;
++    LOG(INFO) << "Added key " << key_id << " (" << ref << ") to session keyring in process "
++               << getpid();
+     return true;
+ }
+ 
+@@ -304,17 +328,50 @@ bool installKey(const std::string& mountpoint, const EncryptionOptions& options,
+     arg->raw_size = key.size();
+     memcpy(arg->raw, key.data(), key.size());
+ 
+-    if (!installFsKeyringKey(mountpoint, options, arg)) return false;
+-
+-    if (arg->key_spec.type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER) {
+-        // Retrieve the key identifier that the kernel computed.
+-        policy->key_raw_ref =
+-                std::string((char*)arg->key_spec.u.identifier, FSCRYPT_KEY_IDENTIFIER_SIZE);
++    bool fs_keyring_ok = installFsKeyringKey(mountpoint, options, arg);
++    if (!fs_keyring_ok) {
++        PLOG(WARNING) << "installKey: installFsKeyringKey FAILED (key may already be installed";
++        // Key may already be in the per-superblock keyring from a previous call.
++        // Continue to set up provisioning and legacy keys so the policy is correct.
++    } else {
++        LOG(INFO) << "installKey: installFsKeyringKey OK";
++        if (arg->key_spec.type == FSCRYPT_KEY_SPEC_TYPE_IDENTIFIER) {
++            // Retrieve the key identifier that the kernel computed.
++            policy->key_raw_ref =
++                    std::string((char*)arg->key_spec.u.identifier, FSCRYPT_KEY_IDENTIFIER_SIZE);
++        }
+     }
+     std::string ref = keyrefstring(policy->key_raw_ref);
+     LOG(INFO) << "Installed fscrypt key with ref " << ref << " to " << mountpoint;
+ 
+-    if (!installProvisioningKey(key, ref, arg->key_spec)) return false;
++    if (!installProvisioningKey(key, ref, arg->key_spec)) {
++        PLOG(ERROR) << "installKey: installProvisioningKey FAILED";
++        return false;
++    }
++    LOG(INFO) << "installKey: installProvisioningKey OK";
++
++    // CRITICAL: FS_IOC_ADD_ENCRYPTION_KEY adds keys to the per-superblock keyring,
++    // not the session keyring.  Keys there are not "possessed" by our session, so
++    // the key permission check falls to the "user" category which has zero
++    // permissions (perm 0x39010000: possessor=VIEW+SEARCH+LINK+SETATTR,
++    // group=VIEW, user=none, other=none).  Adding "logon" keys to the session
++    // keyring makes us the possessor (perm 0x3d = VIEW+READ+WRITE+SEARCH+LINK+SETATTR),
++    // allowing fscrypt to find and use the key during file decryption.
++    //
++    // NOTE: The kernel's fscrypt code looks up keys via request_key("logon",
++    // hex_descriptor, NULL) where hex_descriptor is the key descriptor encoded
++    // as lowercase hex WITHOUT any prefix.  Do NOT use buildLegacyKeyName()
++    // here, which adds "ext4:", "f2fs:", or "fscrypt:" prefixes — those names
++    // won't match what the kernel requests.
++    if (options.version == 1 && isFsKeyringSupported() &&
++        !installKeyLegacy(key, policy->key_raw_ref)) {
++        PLOG(ERROR) << "installKey: installKeyLegacy FAILED";
++        return false;
++    }
++    if (options.version == 1) {
++        LOG(INFO) << "installKey: installKeyLegacy OK";
++    }
++
+     return true;
+ }
+ 

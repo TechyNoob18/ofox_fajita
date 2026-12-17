@@ -1,16 +1,27 @@
 export TARGET_ARCH="arm64-v8a"
 
 # Some about us
-export OF_MAINTAINER=Wishmasterflo
+export OF_MAINTAINER="TechyNoob"
 
 # Build environment stuffs
 export FOX_BUILD_DEVICE="fajita"
+
+# Lunch combos for both OnePlus 6 (enchilada) and OnePlus 6T (fajita)
+add_lunch_combo ofox_fajita-eng
+add_lunch_combo ofox_enchilada-eng
+
+# OrangeFox R12.1-A17 release naming (Android 17, Kernel 4.19)
+# FOX_VERSION is obsolete in OrangeFox 12.1; use FOX_INTERNAL_RELEASE for major version
+# FOX_MAINTAINER_PATCH_VERSION left EMPTY to avoid "R12.1-A17_17" format
+# FOX_BUILD_TYPE="Unofficial" -> OrangeFox-R12.1-A17-Unofficial-fajita
+export FOX_INTERNAL_RELEASE="R12.1-A17"
+export FOX_BUILD_TYPE="Unofficial"
 export ALLOW_MISSING_DEPENDENCIES=true
 export FOX_USE_TWRP_RECOVERY_IMAGE_BUILDER=1
 export OF_DISABLE_MIUI_OTA_BY_DEFAULT=1
 export OF_NO_ADDITIONAL_MIUI_PROPS_CHECK=1
-export TARGET_DEVICE_ALT="enchilada, fajita, oneplus 6, oneplus6, oneplus 6t, OnePlus6t, OP6xT"
-export FOX_TARGET_DEVICES="enchilada, fajita, oneplus 6, oneplus6, oneplus 6t, OnePlus6t, OP6xT"
+export TARGET_DEVICE_ALT="enchilada, fajita, OnePlus6T, OnePlus6, OnePlus6t, oneplus6, OP6xT"
+export FOX_TARGET_DEVICES="enchilada, fajita, OnePlus6T, OnePlus6, OnePlus6t, oneplus6, OP6xT"
 export BUILD_USERNAME="nobody"
 export BUILD_HOSTNAME="android-build"
 
@@ -59,7 +70,10 @@ export FOX_USE_ZIP_BINARY=1
 export FOX_USE_TAR_BINARY=1
 export FOX_USE_BUSYBOX_BINARY=1
 export FOX_USE_BASH_SHELL=1
-export OF_USE_LZ4_COMPRESSION=1
-export FOX_USE_NANO_EDITOR=1
+export OF_USE_LZ4_COMPRESSION=0
+export OF_USE_LZMA_COMPRESSION=1
+export FOX_USE_NANO_EDITOR=0
+export FOX_EXCLUDE_NANO_EDITOR=1
+export OF_DISABLE_EXTRA_ABOUT_PAGE=1
 export OF_DONT_KEEP_LOG_HISTORY=1
 export OF_NO_SPLASH_CHANGE=1

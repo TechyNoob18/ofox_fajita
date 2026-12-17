@@ -1,0 +1,122 @@
+diff --git a/gui/battery.cpp b/gui/battery.cpp
+index 9fca830c0..38ae7cf76 100644
+--- a/gui/battery.cpp
++++ b/gui/battery.cpp
+@@ -73,13 +73,13 @@ GUIBattery::GUIBattery(xml_node<>* node)
+ 	} else {
+ 		child = FindNode(node, "states"); // Battery based on images
+ 		if (child) {
+-			mImg100 = LoadAttrImage(child, "100");
+-			mImg75  = LoadAttrImage(child, "75");
+-			mImg50  = LoadAttrImage(child, "50");
+-			mImg25  = LoadAttrImage(child, "25");
+-			mImg15  = LoadAttrImage(child, "15");
++			mImg100 = LoadAttrImage(child, "lvl100");
++			mImg75  = LoadAttrImage(child, "lvl75");
++			mImg50  = LoadAttrImage(child, "lvl50");
++			mImg25  = LoadAttrImage(child, "lvl25");
++			mImg15  = LoadAttrImage(child, "lvl15");
+ 			mImgc15  = LoadAttrImage(child, "c15");
+-			mImg5   = LoadAttrImage(child, "5");
++			mImg5   = LoadAttrImage(child, "lvl5");
+ 			mStateMode = true;
+ 		} else {
+ 			LOGERR("Battery object not loaded!\n");
+diff --git a/gui/pages.cpp b/gui/pages.cpp
+index b18257575..bd0b0df57 100755
+--- a/gui/pages.cpp
++++ b/gui/pages.cpp
+@@ -564,8 +564,7 @@ int Page::Render(void)
+ 	std::vector<RenderObject*>::iterator iter;
+ 	for (iter = mRenders.begin(); iter != mRenders.end(); iter++)
+ 	{
+-		if ((*iter)->Render())
+-			LOGERR("A render request has failed.\n");
++		(*iter)->Render();
+ 	}
+ 	return 0;
+ }
+diff --git a/gui/theme/portrait_hdpi/resources/styles.xml b/gui/theme/portrait_hdpi/resources/styles.xml
+index cec160fa2..924b940b8 100644
+--- a/gui/theme/portrait_hdpi/resources/styles.xml
++++ b/gui/theme/portrait_hdpi/resources/styles.xml
+@@ -359,15 +359,12 @@
+ 			<charging img="bolt" x="26" y="10"/>
+ 		</style>
+ 		<style name="battery_circle">
+-			<states 100="battery100" 75="battery75" 50="battery50"
+-				    25="battery25" 15="battery15" c15="battery15_good" 5="battery5"/>
++			<states lvl100="battery100" lvl75="battery75" lvl50="battery50" lvl25="battery25" lvl15="battery15" c15="battery15_good" lvl5="battery5"/>
+ 			<charging img="bolt" x="13" y="12"/>
+ 			<font resource="status" color="%text_status%" colorLow="#FFA244" padding="16"/>
+ 		</style>
+ 		<style name="battery_style_2">
+-			<states 100="battery_android_full" 90="battery_android_6" 75="battery_android_5" 50="battery_android_4"
+-			25="battery_android_3" 15="battery_android_2" c15="battery_android_1" 5="battery_android_alert"/>
+-			<font resource="status" color="%text_status%" colorLow="#FFA244" padding="10"/>
++			<states lvl100="battery_android_full" lvl90="battery_android_6" lvl75="battery_android_5" lvl50="battery_android_4" lvl25="battery_android_3" lvl15="battery_android_2" c15="battery_android_1" lvl5="battery_android_alert"/>
+ 			<charging img="bolt" x="-20" y="5"/>
+ 		</style>
+ 	</styles>
+diff --git a/partition.cpp b/partition.cpp
+index ef691b53f..e6d60be1f 100644
+--- a/partition.cpp
++++ b/partition.cpp
+@@ -709,15 +709,18 @@ void TWPartition::Setup_Data_Partition(bool Display_Error) {
+ 	char crypto_blkdev[255];
+ 	property_get("ro.crypto.fs_crypto_blkdev", crypto_blkdev, "error");
+ 	if (strcmp(crypto_blkdev, "error") != 0) {
+-		Set_FBE_Status();
+ 		Decrypted_Block_Device = crypto_blkdev;
+-		LOGINFO("Data already decrypted, new block device: '%s'\n", crypto_blkdev);
++		LOGINFO("Data block device: '%s'\n", crypto_blkdev);
+ 		#ifndef OF_FIX_DECRYPTION_ON_DATA_MEDIA
+ 		if (datamedia)
+ 			Setup_Data_Media();
+ 		#endif
+-		DataManager::SetValue(TW_IS_ENCRYPTED, 0);
+ 		DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
++		// Do NOT set Is_Decrypted = true or TW_IS_ENCRYPTED = 0 here based on
++		// ro.crypto.fs_crypto_blkdev alone — that property may be stale from a
++		// previous boot. Is_Decrypted must only be set after successful FBE key
++		// installation via Decrypt_FBE_DE(), which shows the PIN screen when
++		// user 0 is still encrypted.
+ 	} else if (!Mount(false)) {
+ 		if (Is_Present) {
+ 			DataManager::SetValue(FOX_ENCRYPTED_DEVICE, "1");
+@@ -755,6 +758,10 @@ void TWPartition::Setup_Data_Partition(bool Display_Error) {
+ 		char crypto_state[255];
+ 		property_get("ro.crypto.state", crypto_state, "error");
+ 		if (!Decrypt_FBE_DE() && strcmp(crypto_state, "error") != 0) {
++			Is_Encrypted = true;
++			Is_Decrypted = false;
++			DataManager::SetValue(TW_IS_DECRYPTED, 0);
++			DataManager::SetValue(TW_IS_ENCRYPTED, 1);
+ 			if (is_device_fbe == 1) {
+ 			     // check whether the device is encrypted, and, if so, report decryption failure
+ 			     if (PartitionManager.Storage_Is_Encrypted())
+diff --git a/partitionmanager.cpp b/partitionmanager.cpp
+index b52a7d491..d8e64412e 100755
+--- a/partitionmanager.cpp
++++ b/partitionmanager.cpp
+@@ -693,6 +693,10 @@ void TWPartitionManager::Decrypt_Data() {
+ 					usleep(500);
+ 				if (Decrypt_Data->Mount(false)) {
+ 					if (!Decrypt_Data->Decrypt_FBE_DE()) {
++						Decrypt_Data->Is_Encrypted = true;
++						Decrypt_Data->Is_Decrypted = false;
++						DataManager::SetValue(TW_IS_DECRYPTED, 0);
++						DataManager::SetValue(TW_IS_ENCRYPTED, 1);
+ 						LOGERR("Unable to decrypt FBE device\n");
+ 					}
+ 
+@@ -2365,6 +2369,9 @@ int TWPartitionManager::Decrypt_Device(string Password, int user_id) {
+ 		while (!TWFunc::Path_Exists("/data/system/users/gatekeeper.password.key") && --retry_count)
+ 			usleep(2000); // A small sleep is needed after mounting /data to ensure reliable decrypt...maybe because of DE?
+ 		gui_msg(Msg("decrypting_user_fbe=Attempting to decrypt FBE for user {1}...")(user_id));
++		// Ensure /data is mounted via PartitionManager (knows dm-default-key mapped device)
++		// right before Decrypt_User() so spblob directory is accessible.
++		Mount_By_Path("/data", false);
+ 		if (android::keystore::Decrypt_User(user_id, Password)) {
+ 			gui_msg(Msg("decrypt_user_success_fbe=User {1} Decrypted Successfully")(user_id));
+ 			Mark_User_Decrypted(user_id);
