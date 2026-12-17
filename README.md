@@ -60,6 +60,3 @@ fastboot boot out/target/product/fajita/OrangeFox-R12.1-A17-Unofficial-fajita.im
 ## Credits
 - **Wishmasterflo**
 - **OrangeFox Recovery Team**
-- **TWRP**
-- **LineageOS**
-- **TechyNoob**
