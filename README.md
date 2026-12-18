@@ -10,15 +10,6 @@ This repository is forked from and builds upon [Wishmasterflo/ofox_fajita](https
 
 ---
 
-## Key Fixes Included
-- **Android 17 FBE Decryption:** `Decrypt.cpp` DE key reload on remount, `keystore2` DB sync (`sync_keystore2_db()`), `FsCrypt.cpp` v2 option handling, and `KeyUtil.cpp` v2 key installation.
-- **LZMA Ramdisk Compression:** `lzma -9` ramdisk compression (`BOARD_RAMDISK_USE_LZMA=true`) to keep the total boot image under the 40 MB bootloader limit (`~39 MB`).
-- **ADB & MTP Support:** Explicit `a600000.dwc3` UDC, `configfs` ADB + `ffs.mtp` setup in `init.recovery.qcom.rc` and `init.recovery.usb.rc`.
-- **Orange Splash & UI:** `TARGET_RECOVERY_PIXEL_FORMAT := RGBX_8888` (`DRM_FORMAT_XBGR8888`) to fix R/B channel swap, plus `OF_SCREEN_H=2340` layout and silenced benign render error logs.
-- **Installer Zip Improvements:** Preserves existing Magisk / APatch / KernelSU root, supports `OnePlus6T` device assert, and includes Magisk v31.1 in Fox Addon.
-
----
-
 ## Applying Source Patches
 Before building, apply the patches from [`patches/`](patches/) to the corresponding repositories in your OrangeFox `fox_12.1` source tree:
 
