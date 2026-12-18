@@ -1,21 +1,176 @@
+diff --git a/Files/Magisk.zip b/Files/Magisk.zip
+index 366b60b..b749aa3 100755
+Binary files a/Files/Magisk.zip and b/Files/Magisk.zip differ
 diff --git a/Files/changelog.txt b/Files/changelog.txt
-index 382aa2c..aa16200 100644
+index 382aa2c..42921f1 100644
 --- a/Files/changelog.txt
 +++ b/Files/changelog.txt
-@@ -1,3 +1,16 @@
-+OrangeFox Recovery R13.0-A17 Changelog
-+---------------------------------------
-+
-+== R13.0-A17 (OnePlus 6T / fajita) ==
-+- Maintainer: TechyNoob
-+- Base: OrangeFox R12.1 (fox_12.1) with Android 17 support
-+- Kernel: Prebuilt Linux 4.19.325 for OnePlus 6T (fajita)
-+- Compression: LZMA (-9) ramdisk for < 40 MB boot image
-+- FBE Decryption: Fixed Android 17 fscrypt v2 key installation, Keystore 2.0 DB sync, and DE key reload on remount
-+- UI & Splash: Fixed DRM RGBX_8888 pixel format for official orange splash and accents, and silenced noisy render logs
-+- USB/ADB: Explicit a600000.dwc3 UDC and configfs ADB initialization
+@@ -1,3 +1,12 @@
++Device Notes (OnePlus 6T / fajita, Android 17, Unofficial by TechyNoob)
++---------------------------------------------------------------------------
++- Maintainer: TechyNoob (Unofficial)
++- Added Android 17 support and storage PIN decryption
++- Fixed splash screen and theme colors
++- Fixed ADB sideload, USB debugging, and MTP file transfer
++- Preserves existing root access when flashing the recovery zip
 +
 +
  OrangeFox Recovery R12.0 Changelog
  -----------------------------------
  
+diff --git a/installer/META-INF/com/google/android/update-binary b/installer/META-INF/com/google/android/update-binary
+index 7df3057..78c3dd7 100644
+--- a/installer/META-INF/com/google/android/update-binary
++++ b/installer/META-INF/com/google/android/update-binary
+@@ -9,7 +9,7 @@
+ # ******************************************************
+ 
+ # last_modified
+-MOD_DATE="20260912"
++MOD_DATE="20261218"
+ 
+ # whether to print extra debug messages
+ FOX_INSTALLER_DEBUG_MODE=0
+@@ -297,7 +297,7 @@ CheckRequirements() {
+        if [ -z "$TARGET_DEVICE_ALT" ]; then
+           abort "E3004: This package is for $TARGET_DEVICE. This device ($PRODUCT_DEVICE) is not supported."
+        fi
+-       F=$(echo "$TARGET_DEVICE_ALT" | $GREP -w "$PRODUCT_DEVICE")
++       F=$(echo "$TARGET_DEVICE_ALT" | $GREP -iw "$PRODUCT_DEVICE")
+        if [ -n "$F" ]; then
+           ui_print "- OrangeFox (RELEASE_VER) for $PRODUCT_DEVICE ..."
+        else
+@@ -720,17 +720,16 @@ local F_RAM
+ 	   export PATCHVBMETAFLAG=false
+ 	fi
+ 	
+-   	# extract the ramdisk from the OrangeFox image
++   	# extract the pre-compressed LZMA ramdisk from the OrangeFox image (-n skips decompression)
+    	chmod 0755 "$tool"
+    	ui_print "- Extracting the OrangeFox ramdisk ..."
+-   	"$tool" unpack recovery.img || abort "- I cannot extract the OrangeFox ramdisk. Quitting!"
++   	"$tool" unpack -n recovery.img || abort "- I cannot extract the OrangeFox ramdisk. Quitting!"
+ 
+ 	# deal with ramdisk cpio
+    	if [ ! -f "ramdisk.cpio" ]; then
+    	   abort "- Error extracting the OrangeFox ramdisk. Quitting!"
+    	fi
+-   	cp -f ramdisk.cpio ramdisk-ofrp.cpio
+-   	rm -f ramdisk.cpio
++   	mv -f ramdisk.cpio ramdisk-ofrp.lzma
+    	rm -f kernel dtb kernel_dtb
+ 
+ 	# deal with both slots
+@@ -741,32 +740,97 @@ local F_RAM
+ 		dd bs=1048576 if=$target$slot of=boot.img || abort "- I cannot dump the $name$slot image."
+ 		"$tool" unpack -h boot.img || abort "- I cannot unpack the $name$slot image."
+ 
+-		# kernel string want_initramfs -> skip_initramfs (Magisk)
+-		"$tool" hexpatch kernel 77616E745F696E697472616D6673 736B69705F696E697472616D6673 > /dev/null 2>&1
+-
+-		# kernel string trip_initramfs -> skip_initramfs (SuperSU)
+-		"$tool" hexpatch kernel 747269705F696E697472616D6673 736B69705F696E697472616D6673 > /dev/null 2>&1
+-
+-		# boot.img header cmdline remove skip_override (flar2 patch)
+-		sed -i "s|$(grep '^cmdline=' header | cut -d= -f2-)|$(grep '^cmdline=' header | cut -d= -f2- | sed -e 's/skip_override//' -e 's/  */ /g' -e 's/[ \t]*$//')|" header
++		# Detect existing Magisk / APatch / KernelSU root in boot.img ramdisk
++		root_detected=""
++		if [ -f ramdisk.cpio ]; then
++			if "$tool" cpio ramdisk.cpio "exists .backup/.magisk" 2>/dev/null; then
++				root_detected="Magisk"
++			elif "$tool" cpio ramdisk.cpio "exists kpatch" 2>/dev/null || "$tool" cpio ramdisk.cpio "exists apd" 2>/dev/null; then
++				root_detected="APatch"
++			elif "$tool" cpio ramdisk.cpio "exists kernelsu.ko" 2>/dev/null; then
++				root_detected="KernelSU"
++			fi
++		fi
+ 
+-		cp -f ramdisk-ofrp.cpio ramdisk.cpio
+-		"$tool" repack boot.img || abort "- I cannot repack the $name$slot image!"
++		if [ -n "$root_detected" ]; then
++			if [ -f "ramdisk-ofrp-rooted.lzma" ]; then
++				ui_print "- Reusing preserved $root_detected ramdisk on $name$slot..."
++				cp -f ramdisk-ofrp-rooted.lzma ramdisk.cpio
++			else
++				ui_print "- Detected $root_detected on $name$slot; preserving root + first_stage_ramdisk..."
++				mv -f ramdisk.cpio ramdisk-rooted.cpio
++				"$tool" decompress ramdisk-ofrp.lzma ramdisk.cpio || abort "- Failed to decompress OrangeFox ramdisk."
++				mkdir -p root_preserve
++				(
++					cd root_preserve
++					"$tool" cpio ../ramdisk-rooted.cpio extract 2>/dev/null
++				)
++				for item in first_stage_ramdisk .backup overlay.d init kpatch apd kernelsu.ko; do
++					if [ -e "root_preserve/$item" ]; then
++						if [ -d "root_preserve/$item" ]; then
++							"$tool" cpio ramdisk.cpio "mkdir 0750 $item" 2>/dev/null || true
++							find "root_preserve/$item" -type d | while read -r d; do
++								rel="${d#root_preserve/}"
++								[ "$rel" != "$item" ] && "$tool" cpio ramdisk.cpio "mkdir 0750 $rel" 2>/dev/null || true
++							done
++							find "root_preserve/$item" -type f | while read -r f; do
++								rel="${f#root_preserve/}"
++								"$tool" cpio ramdisk.cpio "add 0750 $rel $f" 2>/dev/null || true
++							done
++							find "root_preserve/$item" -type l | while read -r l; do
++								rel="${l#root_preserve/}"
++								tgt="$(readlink "$l")"
++								[ -n "$tgt" ] && "$tool" cpio ramdisk.cpio "ln $tgt $rel" 2>/dev/null || true
++							done
++						else
++							if [ -L "root_preserve/$item" ]; then
++								tgt="$(readlink "root_preserve/$item")"
++								[ -n "$tgt" ] && "$tool" cpio ramdisk.cpio "ln $tgt $item" 2>/dev/null || true
++							else
++								"$tool" cpio ramdisk.cpio "add 0750 $item root_preserve/$item" 2>/dev/null || true
++							fi
++						fi
++					fi
++				done
++				if [ "$root_detected" = "Magisk" ] && ! "$tool" cpio ramdisk.cpio "exists .backup/init" 2>/dev/null; then
++					"$tool" cpio ramdisk.cpio "ln /system/bin/init .backup/init" 2>/dev/null || true
++				fi
++				rm -rf root_preserve ramdisk-rooted.cpio
++				if "$tool" compress=lzma ramdisk.cpio ramdisk.cpio.lzma 2>/dev/null; then
++					mv -f ramdisk.cpio.lzma ramdisk.cpio
++				fi
++				cp -f ramdisk.cpio ramdisk-ofrp-rooted.lzma
++			fi
++
++			# boot.img header cmdline remove skip_override (flar2 patch)
++			sed -i "s|$(grep '^cmdline=' header | cut -d= -f2-)|$(grep '^cmdline=' header | cut -d= -f2- | sed -e 's/skip_override//' -e 's/  */ /g' -e 's/[ \t]*$//')|" header
++
++			"$tool" repack boot.img || abort "- I cannot repack the $name$slot image!"
++			blockdev --setrw $target$slot
++			cat new-boot.img /dev/zero > $target$slot 2>/dev/null || true
++			sync
++		else
++			# Unrooted slot: flash prebuilt recovery.img directly (keeps exact 4.19 Image.gz-dtb + LZMA ramdisk)
++			ui_print "- Installing OrangeFox to $name$slot..."
++			blockdev --setrw $target$slot
++			cat recovery.img /dev/zero > $target$slot 2>/dev/null || true
++			sync
++		fi
+ 
+-		blockdev --setrw $target$slot
+-		cat new-boot.img /dev/zero > $target$slot 2>/dev/null || true
+ 		rm -f boot.img dtb kernel new-boot.img ramdisk.cpio header
+ 		"$tool" cleanup
+ 	done
+ 
+ 	# tidy up
+-	rm -f ramdisk-ofrp.cpio boot.img new-boot.img
++	rm -f ramdisk-ofrp.lzma ramdisk-ofrp-rooted.lzma boot.img new-boot.img
+ 	"$tool" cleanup
+ 
+ 	cd $TMP_DIR
+-	if [ "$name" = "boot" ]; then
++	if [ -n "$root_detected" ]; then
++	   ui_print "- Preserved $root_detected root access + first_stage_ramdisk."
++	elif [ "$name" = "boot" ]; then
+ 	   ui_print " "
+-	   ui_print "*** NOTE: You are now unrooted! ***"
++	   ui_print "*** NOTE: You are now unrooted! (Reflash Magisk 31.1 from Fox Addon if needed) ***"
+ 	   ui_print " "
+ 	   ui_print " "
+ 	fi

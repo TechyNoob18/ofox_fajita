@@ -58,6 +58,19 @@ index cec160fa2..924b940b8 100644
  			<charging img="bolt" x="-20" y="5"/>
  		</style>
  	</styles>
+diff --git a/orangefox.mk b/orangefox.mk
+index 7dfccd406..bda24f701 100644
+--- a/orangefox.mk
++++ b/orangefox.mk
+@@ -21,7 +21,7 @@
+ LOCAL_CFLAGS += -Wno-unused-parameter -Wno-unused-function -Wno-unused-variable
+ 
+ # Canonical release version
+-FOX_INTERNAL_RELEASE := R12.0
++FOX_INTERNAL_RELEASE ?= R12.1
+ LOCAL_CFLAGS += -DFOX_INTERNAL_RELEASE='"$(FOX_INTERNAL_RELEASE)"'
+ 
+ ifneq ($(FOX_MAINTAINER_PATCH_VERSION),)
 diff --git a/partition.cpp b/partition.cpp
 index ef691b53f..e6d60be1f 100644
 --- a/partition.cpp
